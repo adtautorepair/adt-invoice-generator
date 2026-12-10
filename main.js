@@ -171,8 +171,7 @@ ipcMain.handle('mail:send', async (e, o) => {
 /* ---------- AI note helper (Google Gemini free tier) ---------- */
 async function callGemini(apiKey, model, prompt) {
   const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + encodeURIComponent(apiKey);
-  // thinkingBudget:0 turns off the model's slow "reasoning" step so it answers instantly (these are short rewrites).
-  const body = { contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.3, thinkingConfig: { thinkingBudget: 0 } } };
+  const body = { contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.3 } };
   const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const data = await res.json().catch(() => ({}));
   return { res, data };
@@ -186,15 +185,15 @@ async function pickModel(apiKey) {
       (m.supportedGenerationMethods || []).includes('generateContent') &&
       !/vision|image|imagen|tts|audio|embedding|aqa|gemma/i.test(m.name || ''));
     const byPref = (re) => models.find(m => re.test(m.name || ''));
-    const chosen = byPref(/flash-latest/i) || byPref(/flash/i) || byPref(/latest/i) || models[0];
+    const chosen = byPref(/flash-lite-latest/i) || byPref(/flash-lite/i) || byPref(/flash-latest/i) || byPref(/flash/i) || byPref(/latest/i) || models[0];
     return chosen ? String(chosen.name).replace(/^models\//, '') : null;
   } catch (e) { return null; }
 }
 // Stream a Gemini response, calling onDelta(text) for each chunk as it arrives.
-async function streamGemini(apiKey, model, prompt, onDelta) {
+// genExtra is merged into generationConfig (used to try different speed/thinking settings).
+async function streamGemini(apiKey, model, prompt, onDelta, genExtra) {
   const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':streamGenerateContent?alt=sse&key=' + encodeURIComponent(apiKey);
-  // thinkingBudget:0 turns off the model's slow "reasoning" step so streaming starts right away.
-  const body = { contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.3, thinkingConfig: { thinkingBudget: 0 } } };
+  const body = { contents: [{ parts: [{ text: prompt }] }], generationConfig: Object.assign({ temperature: 0.3 }, genExtra || {}) };
   const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   if (!res.ok) { const data = await res.json().catch(() => ({})); return { ok: false, res, data }; }
   const reader = res.body.getReader();
@@ -223,6 +222,23 @@ async function streamGemini(apiKey, model, prompt, onDelta) {
   }
   return { ok: true, text: full.trim() };
 }
+// Turn off the slow "thinking" step for speed, but NEVER let that break the call.
+// Model generations disagree on how: Gemini 3.x wants thinkingLevel:"minimal",
+// Gemini 2.5 wants thinkingBudget:0, and some reject both (400). So we try the fast
+// options first and always fall back to a plain request that every model accepts.
+async function streamWithSpeed(apiKey, model, prompt, onDelta) {
+  const speedModes = [
+    { thinkingConfig: { thinkingLevel: 'minimal' } }, // Gemini 3.x fast path
+    { thinkingConfig: { thinkingBudget: 0 } },         // Gemini 2.5 fast path
+    {}                                                 // universal fallback — always works
+  ];
+  let r;
+  for (let i = 0; i < speedModes.length; i++) {
+    r = await streamGemini(apiKey, model, prompt, onDelta, speedModes[i]);
+    if (r.ok) return r;
+  }
+  return r; // last attempt was the plain request; caller inspects the error
+}
 ipcMain.handle('ai:improve', async (e, o) => {
   try {
     if (!o.apiKey) return { ok: false, error: 'No Gemini API key set (Settings > AI note helper).' };
@@ -235,11 +251,11 @@ ipcMain.handle('ai:improve', async (e, o) => {
     const onDelta = (d) => { try { e.sender.send('ai:chunk', { reqId: o.reqId, delta: d }); } catch (_) {} };
     let model = (o.model && String(o.model).trim()) || 'gemini-flash-lite-latest';
     if (model === 'gemini-flash-latest') model = 'gemini-flash-lite-latest'; // upgrade old default to the faster Flash-Lite
-    let r = await streamGemini(o.apiKey, model, prompt, onDelta);
-    // If the chosen model is retired/unavailable, auto-discover a working one and retry once.
-    if (!r.ok && /not found|not available|no longer available|not supported|unsupported/i.test(JSON.stringify(r.data || {}))) {
+    let r = await streamWithSpeed(o.apiKey, model, prompt, onDelta);
+    // If the chosen model is retired/unavailable for this key, auto-discover a working one and retry once.
+    if (!r.ok && /not found|not available|no longer available|not supported|unsupported|permission|does not have access/i.test(JSON.stringify(r.data || {}))) {
       const alt = await pickModel(o.apiKey);
-      if (alt && alt !== model) { model = alt; r = await streamGemini(o.apiKey, model, prompt, onDelta); }
+      if (alt && alt !== model) { model = alt; r = await streamWithSpeed(o.apiKey, alt, prompt, onDelta); }
     }
     if (!r.ok) return { ok: false, error: (r.data && r.data.error && r.data.error.message) || ('HTTP ' + (r.res && r.res.status)) };
     if (!r.text) return { ok: false, error: 'No response from the AI. Check your API key.' };
